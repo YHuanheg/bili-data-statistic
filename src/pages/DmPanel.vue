@@ -24,9 +24,9 @@ import storage from '../utils/storage';
 import * as utils from '../utils/utils';
 import { runtimeCdnUrls } from '../config/cdn';
 
-const ECHARTS_URL = runtimeCdnUrls.echarts;
-const WORDCLOUD_URL = runtimeCdnUrls.echartsWordcloud;
-const HTML2CANVAS_URL = runtimeCdnUrls.html2canvas;
+const ECHARTS_URLS = runtimeCdnUrls.echartsCandidates;
+const WORDCLOUD_URLS = runtimeCdnUrls.wordcloudCandidates;
+const HTML2CANVAS_URLS = runtimeCdnUrls.html2canvasCandidates;
 const DEFAULT_EXTERNAL_PANEL_URL = 'https://zbpine.github.io/bili-data-statistic/';
 const EXTERNAL_PANEL_SELECTED_KEY = 'external.panelUrl.selected';
 const EXTERNAL_PANEL_LEGACY_KEY = 'external.panelUrl';
@@ -42,17 +42,8 @@ const findScriptBySrcPart = (srcPart) => {
   return Array.from(document.scripts || []).find((script) => String(script?.src || '').includes(srcPart));
 };
 
-const appendPageScript = (url) => {
-  if (pageScriptTasks.has(url)) {
-    return pageScriptTasks.get(url);
-  }
-
-  const existing = findScriptBySrcPart(url);
-  if (existing) {
-    return Promise.resolve();
-  }
-
-  const task = new Promise((resolve, reject) => {
+const loadPageScript = (url) =>
+  new Promise((resolve, reject) => {
     const script = document.createElement('script');
     script.src = url;
     script.async = true;
@@ -62,13 +53,41 @@ const appendPageScript = (url) => {
       resolve();
     };
     script.onerror = () => {
-      pageScriptTasks.delete(url);
+      script.remove();
       reject(new Error(`load script failed: ${url}`));
     };
     (document.head || document.documentElement).appendChild(script);
   });
 
-  pageScriptTasks.set(url, task);
+// urls 支持单条地址或候选数组：按顺序尝试，任一成功即可，全部失败才 reject。
+const appendPageScript = (urls) => {
+  const candidates = (Array.isArray(urls) ? urls : [urls])
+    .map((url) => String(url || '').trim())
+    .filter(Boolean);
+  const cacheKey = candidates.join('|');
+  if (!cacheKey) {
+    return Promise.reject(new Error('load script failed: 无可用的脚本地址'));
+  }
+  if (pageScriptTasks.has(cacheKey)) {
+    return pageScriptTasks.get(cacheKey);
+  }
+
+  const task = (async () => {
+    let lastError = null;
+    for (const url of candidates) {
+      if (findScriptBySrcPart(url)) return;
+      try {
+        await loadPageScript(url);
+        return;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error(`load script failed: ${candidates[0]}`);
+  })();
+
+  pageScriptTasks.set(cacheKey, task);
+  task.catch(() => pageScriptTasks.delete(cacheKey));
   return task;
 };
 
@@ -76,22 +95,28 @@ const ensurePageEcharts = async () => {
   if (!echartsLoadTask) {
     echartsLoadTask = (async () => {
       if (!runtimeWindow?.echarts?.init) {
-        await appendPageScript(ECHARTS_URL);
+        await appendPageScript(ECHARTS_URLS);
       }
-      await appendPageScript(WORDCLOUD_URL);
+      await appendPageScript(WORDCLOUD_URLS);
       if (!runtimeWindow?.echarts?.init) {
         throw new Error('echarts 未加载到 window');
       }
     })();
   }
-  await echartsLoadTask;
+  try {
+    await echartsLoadTask;
+  } catch (error) {
+    // 失败结果不缓存，切换 CDN 线路后可以重试
+    echartsLoadTask = null;
+    throw error;
+  }
 };
 
 const ensurePageHtml2canvas = async () => {
   if (!html2canvasLoadTask) {
     html2canvasLoadTask = (async () => {
       if (!runtimeWindow?.html2canvas) {
-        await appendPageScript(HTML2CANVAS_URL);
+        await appendPageScript(HTML2CANVAS_URLS);
       }
       if (!runtimeWindow?.html2canvas) {
         throw new Error('html2canvas 未加载到 window');
@@ -99,7 +124,12 @@ const ensurePageHtml2canvas = async () => {
       return runtimeWindow.html2canvas;
     })();
   }
-  return await html2canvasLoadTask;
+  try {
+    return await html2canvasLoadTask;
+  } catch (error) {
+    html2canvasLoadTask = null;
+    throw error;
+  }
 };
 
 const normalizeExternalPanelUrl = (value) => {

@@ -10992,6 +10992,15 @@ ${percentages[params.dataIndex]}%`
   };
   const buildNpmUrl = (base, path) => `${base}npm/${path}`;
   const buildGhUrl = (base, path) => `${base}gh/${path}`;
+  const buildRuntimeScriptCandidates = (profileOrBase, npmPath, npmmirrorPath) => {
+    const primary = resolveCdnBase(profileOrBase);
+    const mirror = primary.includes("jsdmirror.com") ? CDN_BASES.jsdelivr : CDN_BASES.jsdmirror;
+    const candidates = [buildNpmUrl(primary, npmPath), buildNpmUrl(mirror, npmPath)];
+    if (npmmirrorPath) {
+      candidates.push(`https://registry.npmmirror.com/${npmmirrorPath}`);
+    }
+    return Array.from(new Set(candidates));
+  };
   const createCdnUrls = (profileOrBase) => {
     const base = resolveCdnBase(profileOrBase);
     return {
@@ -11003,8 +11012,23 @@ ${percentages[params.dataIndex]}%`
       staticHtmlCn: buildGhUrl(base, `${SELF_REPO_SLUG}@main/docs/cn/index.html`),
       favicon: buildGhUrl(base, `${SELF_REPO_SLUG}@main/docs/favicon.ico`),
       echarts: buildNpmUrl(base, "echarts@6/dist/echarts.min.js"),
+      echartsCandidates: buildRuntimeScriptCandidates(
+        base,
+        "echarts@6/dist/echarts.min.js",
+        "echarts/latest/files/dist/echarts.min.js"
+      ),
       echartsWordcloud: buildNpmUrl(base, "echarts-wordcloud@2/dist/echarts-wordcloud.min.js"),
+      wordcloudCandidates: buildRuntimeScriptCandidates(
+        base,
+        "echarts-wordcloud@2/dist/echarts-wordcloud.min.js",
+        "echarts-wordcloud/latest/files/dist/echarts-wordcloud.min.js"
+      ),
       html2canvas: buildNpmUrl(base, "html2canvas@1.4.1/dist/html2canvas.min.js"),
+      html2canvasCandidates: buildRuntimeScriptCandidates(
+        base,
+        "html2canvas@1.4.1/dist/html2canvas.min.js",
+        "html2canvas/1.4.1/files/dist/html2canvas.min.js"
+      ),
       jiebaWasm: buildNpmUrl(base, "jieba-wasm@2.4.0/pkg/web/jieba_rs_wasm.js")
     };
   };
@@ -11590,60 +11614,80 @@ ${doc.documentElement.outerHTML}`;
     },
     emits: ["update:url"],
     setup(__props2, { emit: __emit2 }) {
-      const ECHARTS_URL = runtimeCdnUrls.echarts;
-      const WORDCLOUD_URL = runtimeCdnUrls.echartsWordcloud;
-      const HTML2CANVAS_URL = runtimeCdnUrls.html2canvas;
+      const ECHARTS_URLS = runtimeCdnUrls.echartsCandidates;
+      const WORDCLOUD_URLS = runtimeCdnUrls.wordcloudCandidates;
+      const HTML2CANVAS_URLS = runtimeCdnUrls.html2canvasCandidates;
       let echartsLoadTask = null;
       let html2canvasLoadTask = null;
       const pageScriptTasks = new Map();
       const findScriptBySrcPart = (srcPart) => {
         return Array.from(document.scripts || []).find((script) => String(script?.src || "").includes(srcPart));
       };
-      const appendPageScript = (url) => {
-        if (pageScriptTasks.has(url)) {
-          return pageScriptTasks.get(url);
+      const loadPageScript = (url) => new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = url;
+        script.async = true;
+        script.dataset.bdsEcharts = "true";
+        script.onload = () => {
+          script.dataset.bdsLoaded = "true";
+          resolve();
+        };
+        script.onerror = () => {
+          script.remove();
+          reject(new Error(`load script failed: ${url}`));
+        };
+        (document.head || document.documentElement).appendChild(script);
+      });
+      const appendPageScript = (urls) => {
+        const candidates = (Array.isArray(urls) ? urls : [urls]).map((url) => String(url || "").trim()).filter(Boolean);
+        const cacheKey = candidates.join("|");
+        if (!cacheKey) {
+          return Promise.reject(new Error("load script failed: 无可用的脚本地址"));
         }
-        const existing = findScriptBySrcPart(url);
-        if (existing) {
-          return Promise.resolve();
+        if (pageScriptTasks.has(cacheKey)) {
+          return pageScriptTasks.get(cacheKey);
         }
-        const task = new Promise((resolve, reject) => {
-          const script = document.createElement("script");
-          script.src = url;
-          script.async = true;
-          script.dataset.bdsEcharts = "true";
-          script.onload = () => {
-            script.dataset.bdsLoaded = "true";
-            resolve();
-          };
-          script.onerror = () => {
-            pageScriptTasks.delete(url);
-            reject(new Error(`load script failed: ${url}`));
-          };
-          (document.head || document.documentElement).appendChild(script);
-        });
-        pageScriptTasks.set(url, task);
+        const task = (async () => {
+          let lastError = null;
+          for (const url of candidates) {
+            if (findScriptBySrcPart(url)) return;
+            try {
+              await loadPageScript(url);
+              return;
+            } catch (error) {
+              lastError = error;
+            }
+          }
+          throw lastError || new Error(`load script failed: ${candidates[0]}`);
+        })();
+        pageScriptTasks.set(cacheKey, task);
+        task.catch(() => pageScriptTasks.delete(cacheKey));
         return task;
       };
       const ensurePageEcharts = async () => {
         if (!echartsLoadTask) {
           echartsLoadTask = (async () => {
             if (!runtimeWindow2?.echarts?.init) {
-              await appendPageScript(ECHARTS_URL);
+              await appendPageScript(ECHARTS_URLS);
             }
-            await appendPageScript(WORDCLOUD_URL);
+            await appendPageScript(WORDCLOUD_URLS);
             if (!runtimeWindow2?.echarts?.init) {
               throw new Error("echarts 未加载到 window");
             }
           })();
         }
-        await echartsLoadTask;
+        try {
+          await echartsLoadTask;
+        } catch (error) {
+          echartsLoadTask = null;
+          throw error;
+        }
       };
       const ensurePageHtml2canvas = async () => {
         if (!html2canvasLoadTask) {
           html2canvasLoadTask = (async () => {
             if (!runtimeWindow2?.html2canvas) {
-              await appendPageScript(HTML2CANVAS_URL);
+              await appendPageScript(HTML2CANVAS_URLS);
             }
             if (!runtimeWindow2?.html2canvas) {
               throw new Error("html2canvas 未加载到 window");
@@ -11651,7 +11695,12 @@ ${doc.documentElement.outerHTML}`;
             return runtimeWindow2.html2canvas;
           })();
         }
-        return await html2canvasLoadTask;
+        try {
+          return await html2canvasLoadTask;
+        } catch (error) {
+          html2canvasLoadTask = null;
+          throw error;
+        }
       };
       const normalizeExternalPanelUrl = (value) => {
         const text = String(value || "").trim();
